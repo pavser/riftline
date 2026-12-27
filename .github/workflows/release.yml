@@ -1,0 +1,65 @@
+# Отдаёт готовую версию игры лаунчеру. Как пользоваться: раздел 9 в AGENTS.md репозитория игры.
+name: Выпустить версию
+run-name: ${{ inputs.trial && 'Проба' || 'Выпуск' }} ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Номер версии. Три архива уже лежат в черновике build-<номер>
+        required: true
+        type: string
+        default: v0.0
+      trial:
+        description: Только проверить, игрокам не отдавать
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# Two releases at once would overwrite each other's list of versions.
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    # The key of the launcher is a secret of this environment, and only the main branch may use it.
+    environment: launcher
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Взять архивы из черновика
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+$ ]] || { echo "::error::Странный номер версии: $VERSION"; exit 1; }
+          gh release download "build-$VERSION" --dir archives
+
+      - name: Проверить архивы
+        run: python3 release/builds.py "$VERSION" archives builds
+
+      - name: Разрезать и подписать
+        env:
+          LAUNCHER_KEY: ${{ secrets.LAUNCHER_KEY }}
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/key"
+          trap 'rm -r "$RUNNER_TEMP/key"' EXIT
+          printf '%s\n' "$LAUNCHER_KEY" > "$RUNNER_TEMP/key/launcher-key.pem"
+          unset LAUNCHER_KEY
+          install -m 700 release/riftline-pack "$RUNNER_TEMP/key/"
+          python3 release/release.py "$VERSION" --windows builds/windows --linux builds/linux --mac builds/mac \
+            --news builds/windows/CHANGELOG.md --key "$RUNNER_TEMP/key/launcher-key.pem"
+
+      - name: Отдать игрокам
+        if: ${{ !inputs.trial }}
+        run: |
+          python3 release/release.py "$VERSION" --publish
+          gh release delete "build-$VERSION" --yes
